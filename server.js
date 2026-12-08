@@ -6,6 +6,7 @@ const SECRET=process.env.SESSION_SECRET||crypto.randomBytes(16).toString('hex');
 const ALLOWED=(process.env.ALLOWED_EMAILS||'').toLowerCase().split(',').map(s=>s.trim()).filter(Boolean);
 const GID=process.env.GOOGLE_CLIENT_ID||'',GSEC=process.env.GOOGLE_CLIENT_SECRET||'';
 const BRIDGE_TOKEN=process.env.BRIDGE_TOKEN||'';
+const MAIL_URL=process.env.MAIL_WEBHOOK_URL||'',MAIL_SECRET=process.env.MAIL_WEBHOOK_SECRET||'',INSTINCT_ADDR=(process.env.INSTINCT_ADDR||'mq9dyn@mail.instinct.com').toLowerCase();
 const DEV_LOGIN=process.env.DEV_LOGIN==='1';
 const DATA=process.env.DATA_DIR||path.join(__dirname,'data');
 fs.mkdirSync(DATA,{recursive:true});
@@ -56,6 +57,18 @@ const srv=http.createServer(async(req,res)=>{
   if(p.startsWith('/api/bridge/')){
     if(!BRIDGE_TOKEN||req.headers.authorization!=='Bearer '+BRIDGE_TOKEN)return send(res,401,{error:'unauthorized'});
     if(p==='/api/bridge/pending'){lastPoll=Date.now();const out=[];for(const us of Object.values(db.users))for(const c of us.chats)for(const m of c.messages)if(m.to==='instinct'&&m.status==='queued')out.push({user:us.email,chat:c.id,message:m.id,text:m.text,title:c.title});return send(res,200,{pending:out})}
+    if(p==='/api/bridge/ingest'&&req.method==='POST'){
+      lastPoll=Date.now();const b=await body(req);let n=0;
+      for(const m of (b.messages||[])){
+        const from=String(m.from||'').toLowerCase();if(!from.includes(INSTINCT_ADDR))continue;
+        const t=/\[WS-([a-f0-9]{12})\]/.exec(String(m.subject||''));if(!t)continue;
+        let hit=null;for(const us of Object.values(db.users)){const c=us.chats.find(x=>x.id===t[1]);if(c){hit=c;break}}
+        if(!hit||hit.messages.some(x=>x.mailId&&x.mailId===m.id))continue;
+        hit.messages.forEach(x=>{if(x.to==='instinct'&&x.status!=='answered')x.status='answered'});
+        hit.messages.push({id:uid(),mailId:m.id,role:'assistant',who:'Instinct (email)',text:String(m.body||'').slice(0,20000),ts:Date.now()});hit.ts=Date.now();n++;
+      }
+      save();return send(res,200,{ok:true,ingested:n});
+    }
     if(p==='/api/bridge/reply'&&req.method==='POST'){const b=await body(req);const us=db.users[b.user];const c=us&&us.chats.find(x=>x.id===b.chat);if(!c)return send(res,404,{error:'no chat'});
       const orig=c.messages.find(x=>x.id===b.message);if(orig)orig.status='answered';
       c.messages.push({id:uid(),role:'assistant',who:'Instinct',text:String(b.text||'').slice(0,20000),ts:Date.now()});save();return send(res,200,{ok:true})}
@@ -80,7 +93,7 @@ const srv=http.createServer(async(req,res)=>{
   }
   if(p==='/auth/dev'&&DEV_LOGIN){res.writeHead(302,{location:'/','set-cookie':'s='+mkCookie(ALLOWED[0])+'; HttpOnly; Path=/; SameSite=Lax'});return res.end()}
   if(p==='/auth/logout'){res.writeHead(302,{location:'/','set-cookie':'s=; Path=/; Max-Age=0'});return res.end()}
-  if(p==='/api/config')return send(res,200,{google:!!GID,bridge:bridgeLive(),builtin:!!BUILTIN,dev:DEV_LOGIN});
+  if(p==='/api/config')return send(res,200,{google:!!GID,bridge:bridgeLive(),builtin:!!BUILTIN,dev:DEV_LOGIN,mail:!!MAIL_URL});
   if(p.startsWith('/api/')){
     const email=readSess(req);if(!email)return send(res,401,{error:'login'});
     const us=user(email);const b=req.method==='POST'||req.method==='PUT'?await body(req):{};
@@ -94,8 +107,9 @@ const srv=http.createServer(async(req,res)=>{
       if(seg[2]==='send'&&req.method==='POST'){
         const text=String(b.text||'').trim();if(!text)return send(res,400,{error:'empty'});
         const um={id:uid(),role:'user',text,ts:Date.now()};
-        if(b.model==='instinct'){um.to='instinct';um.status='queued';c.messages.push(um);if(c.title==='New chat')c.title=text.slice(0,40);c.ts=Date.now();save();
-          return send(res,200,{queued:true,chat:c})}
+        if(b.model==='instinct'){um.to='instinct';um.status='queued';c.messages.push(um);if(c.title==='New chat')c.title=text.slice(0,40);c.ts=Date.now();
+          if(MAIL_URL){try{const r=await fetch(MAIL_URL,{method:'POST',redirect:'follow',headers:{'content-type':'text/plain'},body:JSON.stringify({secret:MAIL_SECRET,to:INSTINCT_ADDR,subject:'[WS-'+c.id+'] '+c.title,body:text+'\n\n--\nSent from the Workspace app by '+email+'. Reply to this email; keep the [WS-'+c.id+'] tag in the subject. Money, deletes and account changes must be confirmed on WhatsApp.'}),signal:AbortSignal.timeout(30000)});const j=await r.json().catch(()=>({}));if(j.ok)um.status='emailed';else um.status='queued'}catch(e){um.status='queued'}}
+          save();return send(res,200,{queued:true,chat:c})}
         c.messages.push(um);if(c.title==='New chat')c.title=text.slice(0,40);c.ts=Date.now();
         let m=b.model==='builtin'?BUILTIN:us.models.find(x=>x.id===b.model);
         if(!m){c.messages.push({id:uid(),role:'assistant',who:'System',text:'No model selected. Add a free API key under Models, or pick one.',ts:Date.now(),error:true});save();return send(res,200,{chat:c})}
