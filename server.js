@@ -12,7 +12,7 @@ fs.mkdirSync(DATA,{recursive:true});
 const FILE=path.join(DATA,'db.json');
 let db={users:{}};
 try{db=JSON.parse(fs.readFileSync(FILE,'utf8'))}catch(e){}
-let saveT=null;
+let saveT=null;let lastPoll=0;const bridgeLive=()=>!!BRIDGE_TOKEN&&Date.now()-lastPoll<15*60*1000;
 function save(){clearTimeout(saveT);saveT=setTimeout(()=>fs.writeFile(FILE,JSON.stringify(db),()=>{}),200)}
 const uid=()=>crypto.randomBytes(6).toString('hex');
 function user(email){
@@ -55,7 +55,7 @@ const srv=http.createServer(async(req,res)=>{
   // Instinct bridge (token auth, not session)
   if(p.startsWith('/api/bridge/')){
     if(!BRIDGE_TOKEN||req.headers.authorization!=='Bearer '+BRIDGE_TOKEN)return send(res,401,{error:'unauthorized'});
-    if(p==='/api/bridge/pending'){const out=[];for(const us of Object.values(db.users))for(const c of us.chats)for(const m of c.messages)if(m.to==='instinct'&&m.status==='queued')out.push({user:us.email,chat:c.id,message:m.id,text:m.text,title:c.title});return send(res,200,{pending:out})}
+    if(p==='/api/bridge/pending'){lastPoll=Date.now();const out=[];for(const us of Object.values(db.users))for(const c of us.chats)for(const m of c.messages)if(m.to==='instinct'&&m.status==='queued')out.push({user:us.email,chat:c.id,message:m.id,text:m.text,title:c.title});return send(res,200,{pending:out})}
     if(p==='/api/bridge/reply'&&req.method==='POST'){const b=await body(req);const us=db.users[b.user];const c=us&&us.chats.find(x=>x.id===b.chat);if(!c)return send(res,404,{error:'no chat'});
       const orig=c.messages.find(x=>x.id===b.message);if(orig)orig.status='answered';
       c.messages.push({id:uid(),role:'assistant',who:'Instinct',text:String(b.text||'').slice(0,20000),ts:Date.now()});save();return send(res,200,{ok:true})}
@@ -80,12 +80,12 @@ const srv=http.createServer(async(req,res)=>{
   }
   if(p==='/auth/dev'&&DEV_LOGIN){res.writeHead(302,{location:'/','set-cookie':'s='+mkCookie(ALLOWED[0])+'; HttpOnly; Path=/; SameSite=Lax'});return res.end()}
   if(p==='/auth/logout'){res.writeHead(302,{location:'/','set-cookie':'s=; Path=/; Max-Age=0'});return res.end()}
-  if(p==='/api/config')return send(res,200,{google:!!GID,bridge:!!BRIDGE_TOKEN,builtin:!!BUILTIN,dev:DEV_LOGIN});
+  if(p==='/api/config')return send(res,200,{google:!!GID,bridge:bridgeLive(),builtin:!!BUILTIN,dev:DEV_LOGIN});
   if(p.startsWith('/api/')){
     const email=readSess(req);if(!email)return send(res,401,{error:'login'});
     const us=user(email);const b=req.method==='POST'||req.method==='PUT'?await body(req):{};
     const seg=p.split('/').slice(2);
-    if(seg[0]==='state')return send(res,200,{email,chats:us.chats.map(c=>({id:c.id,title:c.title,project:c.project,n:c.messages.length,ts:c.ts})).sort((a,b)=>b.ts-a.ts),projects:us.projects,skills:us.skills,models:[...(BUILTIN?[{id:'builtin',label:BUILTIN.label,provider:'router',model:BUILTIN.model,hasKey:true}]:[]),...us.models.map(pub)],presets:PRESETS,bridge:!!BRIDGE_TOKEN});
+    if(seg[0]==='state')return send(res,200,{email,chats:us.chats.map(c=>({id:c.id,title:c.title,project:c.project,n:c.messages.length,ts:c.ts})).sort((a,b)=>b.ts-a.ts),projects:us.projects,skills:us.skills,models:[...(BUILTIN?[{id:'builtin',label:BUILTIN.label,provider:'router',model:BUILTIN.model,hasKey:true}]:[]),...us.models.map(pub)],presets:PRESETS,bridge:bridgeLive()});
     if(seg[0]==='chats'&&req.method==='POST'&&!seg[1]){const c={id:uid(),title:b.title||'New chat',project:b.project||null,messages:[],ts:Date.now()};us.chats.push(c);save();return send(res,200,c)}
     if(seg[0]==='chats'&&seg[1]){const c=us.chats.find(x=>x.id===seg[1]);if(!c)return send(res,404,{error:'nf'});
       if(!seg[2]&&req.method==='GET')return send(res,200,c);
