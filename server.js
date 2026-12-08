@@ -1,0 +1,132 @@
+// Workspace platform V1: zero-dependency Node server.
+const http=require('http'),fs=require('fs'),path=require('path'),crypto=require('crypto');
+const PORT=process.env.PORT||3000;
+const BASE=(process.env.BASE_URL||'').replace(/\/$/,'');
+const SECRET=process.env.SESSION_SECRET||crypto.randomBytes(16).toString('hex');
+const ALLOWED=(process.env.ALLOWED_EMAILS||'').toLowerCase().split(',').map(s=>s.trim()).filter(Boolean);
+const GID=process.env.GOOGLE_CLIENT_ID||'',GSEC=process.env.GOOGLE_CLIENT_SECRET||'';
+const BRIDGE_TOKEN=process.env.BRIDGE_TOKEN||'';
+const DEV_LOGIN=process.env.DEV_LOGIN==='1';
+const DATA=process.env.DATA_DIR||path.join(__dirname,'data');
+fs.mkdirSync(DATA,{recursive:true});
+const FILE=path.join(DATA,'db.json');
+let db={users:{}};
+try{db=JSON.parse(fs.readFileSync(FILE,'utf8'))}catch(e){}
+let saveT=null;
+function save(){clearTimeout(saveT);saveT=setTimeout(()=>fs.writeFile(FILE,JSON.stringify(db),()=>{}),200)}
+const uid=()=>crypto.randomBytes(6).toString('hex');
+function user(email){
+  if(!db.users[email]){
+    db.users[email]={email,chats:[],projects:[],skills:[
+      {id:uid(),name:'research',desc:'Sourced comparison reports.',text:'You are a careful researcher. Compare options, state what you do not know, and list sources.'},
+      {id:uid(),name:'video-edit',desc:'Preview first, never post without approval.',text:'For video work: render, check frames, send a low-res preview first. Never post without explicit approval.'}],
+      models:[]};
+    save();
+  }
+  return db.users[email];
+}
+// built-in free model via router (key from env, never sent to browser)
+const BUILTIN=process.env.FREELLM_KEY?{id:'builtin',label:'FreeLLM router (free)',base:process.env.FREELLM_BASE||'https://freellmapi-geek.onrender.com/v1',model:process.env.FREELLM_MODEL||'auto',key:process.env.FREELLM_KEY}:null;
+const PRESETS=[
+ {provider:'Google Gemini',base:'https://generativelanguage.googleapis.com/v1beta/openai',model:'gemini-2.5-flash'},
+ {provider:'NVIDIA (free)',base:'https://integrate.api.nvidia.com/v1',model:'meta/llama-3.3-70b-instruct'},
+ {provider:'Groq',base:'https://api.groq.com/openai/v1',model:'llama-3.3-70b-versatile'},
+ {provider:'OpenRouter',base:'https://openrouter.ai/api/v1',model:'meta-llama/llama-3.3-70b-instruct:free'},
+ {provider:'Cerebras',base:'https://api.cerebras.ai/v1',model:'llama-3.3-70b'},
+ {provider:'Custom (OpenAI-compatible)',base:'',model:''}];
+// sessions
+const sign=v=>crypto.createHmac('sha256',SECRET).update(v).digest('hex');
+function mkCookie(email){const v=Buffer.from(JSON.stringify({e:email,t:Date.now()})).toString('base64url');return v+'.'+sign(v)}
+function readSess(req){const m=/(?:^|; )s=([^;]+)/.exec(req.headers.cookie||'');if(!m)return null;const[v,s]=m[1].split('.');if(!v||s!==sign(v))return null;try{const o=JSON.parse(Buffer.from(v,'base64url'));if(Date.now()-o.t>30*864e5)return null;return ALLOWED.includes(o.e)?o.e:null}catch(e){return null}}
+const send=(res,code,obj,h={})=>{res.writeHead(code,{'content-type':'application/json',...h});res.end(JSON.stringify(obj))};
+const body=req=>new Promise(r=>{let b='';req.on('data',c=>{b+=c;if(b.length>2e6)req.destroy()});req.on('end',()=>{try{r(JSON.parse(b||'{}'))}catch(e){r({})}})});
+const secureCk=BASE.startsWith('https')?'; Secure':'';
+async function llm(m,messages){
+  const r=await fetch(m.base.replace(/\/$/,'')+'/chat/completions',{method:'POST',headers:{'content-type':'application/json',authorization:'Bearer '+m.key},body:JSON.stringify({model:m.model,messages}),signal:AbortSignal.timeout(90000)});
+  const t=await r.text();let j;try{j=JSON.parse(t)}catch(e){}
+  if(!r.ok)throw new Error('Model error '+r.status+': '+(j&&(j.error&&(j.error.message||j.error))||t).toString().slice(0,200));
+  return j.choices[0].message.content;
+}
+const pub=m=>({id:m.id,label:m.label,provider:m.provider,model:m.model,hasKey:true});
+const srv=http.createServer(async(req,res)=>{
+  const u=new URL(req.url,'http://x');const p=u.pathname;
+  try{
+  if(p==='/healthz')return send(res,200,{ok:true});
+  // Instinct bridge (token auth, not session)
+  if(p.startsWith('/api/bridge/')){
+    if(!BRIDGE_TOKEN||req.headers.authorization!=='Bearer '+BRIDGE_TOKEN)return send(res,401,{error:'unauthorized'});
+    if(p==='/api/bridge/pending'){const out=[];for(const us of Object.values(db.users))for(const c of us.chats)for(const m of c.messages)if(m.to==='instinct'&&m.status==='queued')out.push({user:us.email,chat:c.id,message:m.id,text:m.text,title:c.title});return send(res,200,{pending:out})}
+    if(p==='/api/bridge/reply'&&req.method==='POST'){const b=await body(req);const us=db.users[b.user];const c=us&&us.chats.find(x=>x.id===b.chat);if(!c)return send(res,404,{error:'no chat'});
+      const orig=c.messages.find(x=>x.id===b.message);if(orig)orig.status='answered';
+      c.messages.push({id:uid(),role:'assistant',who:'Instinct',text:String(b.text||'').slice(0,20000),ts:Date.now()});save();return send(res,200,{ok:true})}
+    return send(res,404,{error:'nf'});
+  }
+  if(p==='/auth/google'){
+    if(!GID)return send(res,503,{error:'Google login not configured'});
+    const st=uid();
+    const q=new URLSearchParams({client_id:GID,redirect_uri:BASE+'/auth/callback',response_type:'code',scope:'openid email profile',state:st,prompt:'select_account'});
+    res.writeHead(302,{location:'https://accounts.google.com/o/oauth2/v2/auth?'+q,'set-cookie':'st='+st+'; HttpOnly; Path=/; Max-Age=600; SameSite=Lax'+secureCk});return res.end();
+  }
+  if(p==='/auth/callback'){
+    const ck=/(?:^|; )st=([^;]+)/.exec(req.headers.cookie||'');
+    if(!ck||ck[1]!==u.searchParams.get('state')){res.writeHead(302,{location:'/?e=state'});return res.end()}
+    const tr=await fetch('https://oauth2.googleapis.com/token',{method:'POST',headers:{'content-type':'application/x-www-form-urlencoded'},body:new URLSearchParams({code:u.searchParams.get('code')||'',client_id:GID,client_secret:GSEC,redirect_uri:BASE+'/auth/callback',grant_type:'authorization_code'})});
+    const tj=await tr.json();
+    if(!tj.access_token){res.writeHead(302,{location:'/?e=token'});return res.end()}
+    const ui=await (await fetch('https://openidconnect.googleapis.com/v1/userinfo',{headers:{authorization:'Bearer '+tj.access_token}})).json();
+    const email=(ui.email||'').toLowerCase();
+    if(!ui.email_verified||!ALLOWED.includes(email)){res.writeHead(302,{location:'/?e=denied'});return res.end()}
+    res.writeHead(302,{location:'/','set-cookie':'s='+mkCookie(email)+'; HttpOnly; Path=/; Max-Age=2592000; SameSite=Lax'+secureCk});return res.end();
+  }
+  if(p==='/auth/dev'&&DEV_LOGIN){res.writeHead(302,{location:'/','set-cookie':'s='+mkCookie(ALLOWED[0])+'; HttpOnly; Path=/; SameSite=Lax'});return res.end()}
+  if(p==='/auth/logout'){res.writeHead(302,{location:'/','set-cookie':'s=; Path=/; Max-Age=0'});return res.end()}
+  if(p==='/api/config')return send(res,200,{google:!!GID,bridge:!!BRIDGE_TOKEN,builtin:!!BUILTIN,dev:DEV_LOGIN});
+  if(p.startsWith('/api/')){
+    const email=readSess(req);if(!email)return send(res,401,{error:'login'});
+    const us=user(email);const b=req.method==='POST'||req.method==='PUT'?await body(req):{};
+    const seg=p.split('/').slice(2);
+    if(seg[0]==='state')return send(res,200,{email,chats:us.chats.map(c=>({id:c.id,title:c.title,project:c.project,n:c.messages.length,ts:c.ts})).sort((a,b)=>b.ts-a.ts),projects:us.projects,skills:us.skills,models:[...(BUILTIN?[{id:'builtin',label:BUILTIN.label,provider:'router',model:BUILTIN.model,hasKey:true}]:[]),...us.models.map(pub)],presets:PRESETS,bridge:!!BRIDGE_TOKEN});
+    if(seg[0]==='chats'&&req.method==='POST'&&!seg[1]){const c={id:uid(),title:b.title||'New chat',project:b.project||null,messages:[],ts:Date.now()};us.chats.push(c);save();return send(res,200,c)}
+    if(seg[0]==='chats'&&seg[1]){const c=us.chats.find(x=>x.id===seg[1]);if(!c)return send(res,404,{error:'nf'});
+      if(!seg[2]&&req.method==='GET')return send(res,200,c);
+      if(!seg[2]&&req.method==='DELETE'){us.chats=us.chats.filter(x=>x!==c);save();return send(res,200,{ok:1})}
+      if(seg[2]==='rename'){c.title=String(b.title||c.title).slice(0,80);save();return send(res,200,c)}
+      if(seg[2]==='send'&&req.method==='POST'){
+        const text=String(b.text||'').trim();if(!text)return send(res,400,{error:'empty'});
+        const um={id:uid(),role:'user',text,ts:Date.now()};
+        if(b.model==='instinct'){um.to='instinct';um.status='queued';c.messages.push(um);if(c.title==='New chat')c.title=text.slice(0,40);c.ts=Date.now();save();
+          return send(res,200,{queued:true,chat:c})}
+        c.messages.push(um);if(c.title==='New chat')c.title=text.slice(0,40);c.ts=Date.now();
+        let m=b.model==='builtin'?BUILTIN:us.models.find(x=>x.id===b.model);
+        if(!m){c.messages.push({id:uid(),role:'assistant',who:'System',text:'No model selected. Add a free API key under Models, or pick one.',ts:Date.now(),error:true});save();return send(res,200,{chat:c})}
+        let sys=[];const pr=us.projects.find(x=>x.id===c.project);if(pr&&pr.instructions)sys.push('Project "'+pr.name+'": '+pr.instructions);
+        const sk=/^\/([\w-]+)\s*/.exec(text);let userText=text;
+        if(sk){const s=us.skills.find(x=>x.name===sk[1]);if(s){sys.push('Skill '+s.name+': '+s.text);userText=text.slice(sk[0].length)||text}}
+        const hist=c.messages.filter(x=>!x.error&&x.role&&x.to!=='instinct'&&x.who!=='Instinct').slice(-20).map(x=>({role:x.role,content:x===um?userText:x.text}));
+        try{const out=await llm(m,[...(sys.length?[{role:'system',content:sys.join('\n')}]:[]),...hist]);c.messages.push({id:uid(),role:'assistant',who:m.label||m.model,text:out,ts:Date.now()})}
+        catch(e){c.messages.push({id:uid(),role:'assistant',who:'System',text:String(e.message),ts:Date.now(),error:true})}
+        save();return send(res,200,{chat:c})}
+    }
+    if(seg[0]==='projects'){
+      if(req.method==='POST'){const x={id:uid(),name:String(b.name||'Untitled').slice(0,60),desc:String(b.desc||'').slice(0,200),instructions:String(b.instructions||'').slice(0,4000),ts:Date.now()};us.projects.push(x);save();return send(res,200,x)}
+      if(req.method==='DELETE'&&seg[1]){us.projects=us.projects.filter(x=>x.id!==seg[1]);us.chats.forEach(c=>{if(c.project===seg[1])c.project=null});save();return send(res,200,{ok:1})}
+    }
+    if(seg[0]==='skills'){
+      if(req.method==='POST'){const name=String(b.name||'').toLowerCase().replace(/[^a-z0-9-]/g,'-').slice(0,30);if(!name)return send(res,400,{error:'name'});const x={id:uid(),name,desc:String(b.desc||'').slice(0,200),text:String(b.text||'').slice(0,6000)};us.skills=us.skills.filter(s=>s.name!==name);us.skills.push(x);save();return send(res,200,x)}
+      if(req.method==='DELETE'&&seg[1]){us.skills=us.skills.filter(x=>x.id!==seg[1]);save();return send(res,200,{ok:1})}
+    }
+    if(seg[0]==='models'){
+      if(req.method==='POST'){if(!b.key||!b.base||!b.model)return send(res,400,{error:'base, model and key required'});
+        const x={id:uid(),provider:String(b.provider||'Custom'),label:String(b.provider||'Custom')+' · '+b.model,base:String(b.base),model:String(b.model),key:String(b.key)};us.models.push(x);save();return send(res,200,pub(x))}
+      if(req.method==='DELETE'&&seg[1]){us.models=us.models.filter(x=>x.id!==seg[1]);save();return send(res,200,{ok:1})}
+    }
+    return send(res,404,{error:'nf'});
+  }
+  // static
+  let f=p==='/'?'/index.html':p;f=path.normalize(f).replace(/^(\.\.[\/\\])+/,'');
+  const fp=path.join(__dirname,'public',f);
+  if(!fp.startsWith(path.join(__dirname,'public'))||!fs.existsSync(fp)){res.writeHead(404);return res.end('Not found')}
+  res.writeHead(200,{'content-type':fp.endsWith('.html')?'text/html; charset=utf-8':fp.endsWith('.css')?'text/css':'text/plain'});fs.createReadStream(fp).pipe(res);
+  }catch(e){console.error(e);try{send(res,500,{error:'server'})}catch(_){}}
+});
+srv.listen(PORT,()=>console.log('listening',PORT));
