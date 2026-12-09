@@ -156,6 +156,21 @@ const srv=http.createServer(async(req,res)=>{
     const us=user(email);const b=req.method==='POST'||req.method==='PUT'?await body(req):{};
     const seg=p.split('/').slice(2);
     if(seg[0]==='state')return send(res,200,{email,chats:us.chats.map(c=>({id:c.id,title:c.title,project:c.project,n:c.messages.length,ts:c.ts})).sort((a,b)=>b.ts-a.ts),projects:us.projects,skills:us.skills,models:[...(BUILTIN?[{id:'builtin',label:BUILTIN.label,provider:'router',model:BUILTIN.model,hasKey:true}]:[]),...us.models.map(pub)],presets:PRESETS,bridge:bridgeLive()});
+    if(seg[0]==='restore'&&req.method==='POST'){
+      const id=String(b.id||'');if(!/^[a-f0-9]{12}$/.test(id))return send(res,400,{error:'id'});
+      let c=us.chats.find(x=>x.id===id);
+      if(!c){c={id,title:String(b.title||'Restored chat').slice(0,80),project:null,messages:[],ts:Date.now()};us.chats.push(c)}
+      for(const m of (b.messages||[])){
+        const text=String(m.text||'').slice(0,20000);if(!text)continue;
+        const role=m.role==='assistant'?'assistant':'user';
+        if(c.messages.some(x=>x.role===role&&x.text===text))continue;
+        const msg={id:uid(),role,text,ts:Number(m.ts)||Date.now()};
+        if(role==='user'){msg.to='instinct';msg.status='answered'}else{msg.who=String(m.who||'Instinct (email)').slice(0,40)}
+        c.messages.push(msg);
+      }
+      c.messages.sort((a,z)=>a.ts-z.ts);c.ts=Date.now();save();
+      return send(res,200,{chat:c});
+    }
     if(seg[0]==='chats'&&req.method==='POST'&&!seg[1]){const c={id:uid(),title:b.title||'New chat',project:b.project||null,messages:[],ts:Date.now()};us.chats.push(c);save();return send(res,200,c)}
     if(seg[0]==='chats'&&seg[1]){const c=us.chats.find(x=>x.id===seg[1]);if(!c)return send(res,404,{error:'nf'});
       if(!seg[2]&&req.method==='GET')return send(res,200,c);
