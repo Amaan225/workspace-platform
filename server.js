@@ -158,8 +158,10 @@ const srv=http.createServer(async(req,res)=>{
     if(seg[0]==='state')return send(res,200,{email,chats:us.chats.map(c=>({id:c.id,title:c.title,project:c.project,n:c.messages.length,ts:c.ts})).sort((a,b)=>b.ts-a.ts),projects:us.projects,skills:us.skills,models:[...(BUILTIN?[{id:'builtin',label:BUILTIN.label,provider:'router',model:BUILTIN.model,hasKey:true}]:[]),...us.models.map(pub)],presets:PRESETS,bridge:bridgeLive()});
     if(seg[0]==='restore'&&req.method==='POST'){
       const id=String(b.id||'');if(!/^[a-f0-9]{12}$/.test(id))return send(res,400,{error:'id'});
-      let c=us.chats.find(x=>x.id===id);
-      if(!c){c={id,title:String(b.title||'Restored chat').slice(0,80),project:null,messages:[],ts:Date.now()};us.chats.push(c)}
+      const as=String(b.as||'').toLowerCase();
+      const target=(as&&ALLOWED.includes(as))?user(as):us;
+      let c=target.chats.find(x=>x.id===id);
+      if(!c){c={id,title:String(b.title||'Restored chat').slice(0,80),project:null,messages:[],ts:Date.now()};target.chats.push(c)}
       for(const m of (b.messages||[])){
         const text=String(m.text||'').slice(0,20000);if(!text)continue;
         const role=m.role==='assistant'?'assistant':'user';
