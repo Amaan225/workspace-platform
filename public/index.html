@@ -75,7 +75,12 @@ const sig=c=>c.messages.length+'|'+c.messages.map(m=>(m.status||'-')+':'+(m.text
 let sending=false,lastSig='';
 async function refreshNow(){if(!cur||view!=='chat')return;try{const c=await api('chats/'+cur);S=await api('state');refreshChat()}catch(e){}}
 function refreshChat(){const d=$('tx')?$('tx').value:'';const focused=document.activeElement&&document.activeElement.id==='tx';render();if($('tx')){if(d)$('tx').value=d;if(focused)$('tx').focus();$('bd').scrollTop=1e9}}
-setInterval(async()=>{if(!cur||view!=='chat'||sending||document.hidden)return;try{const c=await api('chats/'+cur);if(c&&sig(c)!==lastSig)refreshChat()}catch(e){}},15000)
+let checking=false;
+async function checkChat(){if(checking||!cur||view!=='chat'||sending||document.hidden)return;checking=true;try{const t=await api('chats/'+cur+'/tail');if(t&&t.sig&&t.sig!==lastSig)refreshChat()}catch(e){}checking=false}
+setInterval(checkChat,1000);
+document.addEventListener('visibilitychange',()=>{if(!document.hidden)checkChat()});
+window.addEventListener('focus',checkChat);
+window.addEventListener('online',checkChat);
 async function sendMsg(){const t=$('tx').value.trim();if(!t||sending)return;sending=true;const id=cur;const btn=document.querySelector('.inp .btn');if(btn){btn.disabled=true;btn.style.opacity=.6;btn.textContent='Sending…'}$('tx').value='';$('wait').innerHTML='<div class="msg me">'+esc(t)+'</div><div class="msg ai"><b>…</b>thinking</div>';$('bd').scrollTop=1e9;
 try{await api('chats/'+id+'/send','POST',{text:t,model})}catch(e){sending=false;if(btn){btn.disabled=false;btn.style.opacity=1;btn.textContent='Send'}if($('tx')&&!$('tx').value)$('tx').value=t;return}
 sending=false;S=await api('state');if(cur===id&&view==='chat')render();else renderSide()}

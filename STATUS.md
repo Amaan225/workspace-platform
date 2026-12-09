@@ -25,8 +25,10 @@ LIVE (verified)
   Render's DATABASE_URL env var. Nothing about it is stored in this repo.
 
 ## Chat refresh and recovery (Dec 9, 10:30 PM)
-- The chat view now polls its own chat every 15s while it is open, so a mail reply appears
-  in the app without a reload. The draft in the message box survives the refresh.
+- The chat view checks a tiny /api/chats/<id>/tail signature every 1s while it is open and the tab
+  is visible, and only re-reads the full chat when that signature changed. A mail reply appears
+  in the app within a second or two of landing. The draft in the message box survives the refresh.
+  Checks pause while the tab is hidden and resume on focus.
 - The chat header has a manual refresh button (works on phone) for the same reload.
 - Send is guarded: while a request is in flight the button is disabled, so a double tap
   cannot mail the same message twice.

@@ -176,6 +176,7 @@ const srv=http.createServer(async(req,res)=>{
     if(seg[0]==='chats'&&req.method==='POST'&&!seg[1]){const c={id:uid(),title:b.title||'New chat',project:b.project||null,messages:[],ts:Date.now()};us.chats.push(c);save();return send(res,200,c)}
     if(seg[0]==='chats'&&seg[1]){const c=us.chats.find(x=>x.id===seg[1]);if(!c)return send(res,404,{error:'nf'});
       if(!seg[2]&&req.method==='GET')return send(res,200,c);
+      if(seg[2]==='tail'&&req.method==='GET')return send(res,200,{n:c.messages.length,sig:c.messages.length+'|'+c.messages.map(m=>(m.status||'-')+':'+(m.text||'').length).join(',')+'|'+c.title});
       if(!seg[2]&&req.method==='DELETE'){us.chats=us.chats.filter(x=>x!==c);save();return send(res,200,{ok:1})}
       if(seg[2]==='rename'){c.title=String(b.title||c.title).slice(0,80);save();return send(res,200,c)}
       if(seg[2]==='send'&&req.method==='POST'){
