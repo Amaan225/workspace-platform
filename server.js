@@ -9,12 +9,37 @@ const BRIDGE_TOKEN=process.env.BRIDGE_TOKEN||'';
 const MAIL_URL=process.env.MAIL_WEBHOOK_URL||'',MAIL_SECRET=process.env.MAIL_WEBHOOK_SECRET||'',INSTINCT_ADDR=(process.env.INSTINCT_ADDR||'mq9dyn@mail.instinct.com').toLowerCase();
 const DEV_LOGIN=process.env.DEV_LOGIN==='1';
 const DATA=process.env.DATA_DIR||path.join(__dirname,'data');
-fs.mkdirSync(DATA,{recursive:true});
+try{fs.mkdirSync(DATA,{recursive:true})}catch(e){}
 const FILE=path.join(DATA,'db.json');
 let db={users:{}};
 try{db=JSON.parse(fs.readFileSync(FILE,'utf8'))}catch(e){}
+// persistent store: Postgres (Neon) when DATABASE_URL is set, JSON file otherwise
+const PGURL=process.env.DATABASE_URL||'';
+let pool=null;
+if(PGURL){
+  try{const {Pool}=require('pg');pool=new Pool({connectionString:PGURL,ssl:{rejectUnauthorized:false},max:3});console.log('store: postgres configured')}
+  catch(e){console.error('store: pg init failed:',e.message)}
+}
+async function loadDB(){
+  if(!pool)return;
+  try{
+    await pool.query('create table if not exists app_state(id text primary key, doc jsonb not null, updated_at timestamptz not null default now())');
+    const r=await pool.query("select doc from app_state where id='main'");
+    if(r.rows[0]&&r.rows[0].doc&&r.rows[0].doc.users){db=r.rows[0].doc;console.log('store: loaded from postgres, users='+Object.keys(db.users).length)}
+    else{await pool.query("insert into app_state(id,doc) values('main',$1::jsonb) on conflict (id) do nothing",[JSON.stringify(db)]);console.log('store: seeded postgres')}
+  }catch(e){console.error('store: load failed, falling back to file:',e.message);pool=null}
+}
 let saveT=null;let lastPoll=0;const bridgeLive=()=>!!BRIDGE_TOKEN&&Date.now()-lastPoll<15*60*1000;
-function save(){clearTimeout(saveT);saveT=setTimeout(()=>fs.writeFile(FILE,JSON.stringify(db),()=>{}),200)}
+let pgSaving=false,pgDirty=false;
+async function pgSave(){
+  if(pgSaving){pgDirty=true;return}
+  pgSaving=true;
+  try{await pool.query("insert into app_state(id,doc,updated_at) values('main',$1::jsonb,now()) on conflict (id) do update set doc=$1::jsonb, updated_at=now()",[JSON.stringify(db)])}
+  catch(e){console.error('store: save failed:',e.message)}
+  pgSaving=false;
+  if(pgDirty){pgDirty=false;pgSave()}
+}
+function save(){clearTimeout(saveT);saveT=setTimeout(()=>{if(pool){pgSave()}else{try{fs.writeFile(FILE,JSON.stringify(db),()=>{})}catch(e){}}},200)}
 const uid=()=>crypto.randomBytes(6).toString('hex');
 function user(email){
   if(!db.users[email]){
@@ -175,4 +200,4 @@ const srv=http.createServer(async(req,res)=>{
   res.writeHead(200,{'content-type':fp.endsWith('.html')?'text/html; charset=utf-8':fp.endsWith('.css')?'text/css':'text/plain'});fs.createReadStream(fp).pipe(res);
   }catch(e){console.error(e);try{send(res,500,{error:'server'})}catch(_){}}
 });
-srv.listen(PORT,()=>console.log('listening',PORT));
+loadDB().then(()=>srv.listen(PORT,()=>console.log('listening',PORT)));
