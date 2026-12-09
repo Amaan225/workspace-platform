@@ -35,6 +35,20 @@ LIVE (verified)
 - POST /api/restore (owner session only) recreates a chat under a given 12-hex id with its
   messages. Used once to put back chat 05b64321f766 ("Wassup") after the 10:24 deploy wiped it.
 
+## Bridge speed (Dec 9, 11:49 PM)
+- The one-minute trigger now runs a polling loop for 55s inside each execution, checking Gmail every
+  ~4s (poll() wraps pollOnce()). Reply wait is ~2-8s typical, ~10s worst, instead of up to 60s.
+  Free-tier cost: about 55 minutes of script runtime a day against a 90-minute consumer cap.
+- Gmail push (Pub/Sub) scaffolding is built but not active: topic gmail-watch, push subscription
+  ws-gmail-push -> the script /exec URL, gmail-api-push@system.gserviceaccount.com granted
+  Pub/Sub Publisher, and doPost handles a Pub/Sub push envelope by calling pollOnce().
+  Blocked on: users.watch returns 403 because the Gmail API is not enabled in the Apps Script
+  project's own Cloud project (1076303145869), which this account cannot open in the console.
+  Fix needs the script moved to a Cloud project we control (superb-app-516120-r1), which changes
+  the script's OAuth client and needs a maintenance window.
+- App side: open chat checks /api/chats/<id>/tail every 1s; measured 1.09s from server-side
+  change to on-screen.
+
 ## Mail scope (Amaan approved 10:09 PM, Dec 9: "Ha thik")
 - Mail sent from the app reaches Instinct as Amaan, from geekadonis225@gmail.com; replies come back into the app chat.
 - Instinct may do real work from those mails: code, files, answers.
