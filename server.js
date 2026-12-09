@@ -60,10 +60,13 @@ const srv=http.createServer(async(req,res)=>{
     if(p==='/api/bridge/ingest'&&req.method==='POST'){
       lastPoll=Date.now();const b=await body(req);let n=0;
       for(const m of (b.messages||[])){
-        const from=String(m.from||'').toLowerCase();if(!from.includes(INSTINCT_ADDR))continue;
+        const rawFrom=String(m.from||'').toLowerCase();const ang=/<([^<>\s]+@[^<>\s]+)>/.exec(rawFrom);const fromAddr=ang?ang[1]:((/[^\s<>,;"]+@[^\s<>,;"]+/.exec(rawFrom)||[])[0]||'');
+        if(fromAddr!==INSTINCT_ADDR)continue;
+        if(m.spam===true||m.bulk===true)continue;
         const t=/\[WS-([a-f0-9]{12})\]/.exec(String(m.subject||''));if(!t)continue;
         let hit=null;for(const us of Object.values(db.users)){const c=us.chats.find(x=>x.id===t[1]);if(c){hit=c;break}}
         if(!hit||hit.messages.some(x=>x.mailId&&x.mailId===m.id))continue;
+        if(!hit.messages.some(x=>x.to==='instinct'))continue;
         hit.messages.forEach(x=>{if(x.to==='instinct'&&x.status!=='answered')x.status='answered'});
         hit.messages.push({id:uid(),mailId:m.id,role:'assistant',who:'Instinct (email)',text:String(m.body||'').slice(0,20000),ts:Date.now()});hit.ts=Date.now();n++;
       }
