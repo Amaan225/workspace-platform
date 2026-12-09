@@ -42,6 +42,25 @@ function readSess(req){const m=/(?:^|; )s=([^;]+)/.exec(req.headers.cookie||'');
 const send=(res,code,obj,h={})=>{res.writeHead(code,{'content-type':'application/json',...h});res.end(JSON.stringify(obj))};
 const body=req=>new Promise(r=>{let b='';req.on('data',c=>{b+=c;if(b.length>2e6)req.destroy()});req.on('end',()=>{try{r(JSON.parse(b||'{}'))}catch(e){r({})}})});
 const secureCk=BASE.startsWith('https')?'; Secure':'';
+let JW={t:0,keys:[]};
+async function googleKeys(){
+  if(Date.now()-JW.t<36e5&&JW.keys.length)return JW.keys;
+  const r=await fetch('https://www.googleapis.com/oauth2/v3/certs',{signal:AbortSignal.timeout(15000)});
+  const j=await r.json();JW={t:Date.now(),keys:j.keys||[]};return JW.keys;
+}
+async function verifyIdToken(tok){
+  const parts=String(tok).split('.');if(parts.length!==3)throw new Error('bad token');
+  const head=JSON.parse(Buffer.from(parts[0],'base64url')),pay=JSON.parse(Buffer.from(parts[1],'base64url'));
+  if(head.alg!=='RS256')throw new Error('alg');
+  const keys=await googleKeys();const k=keys.find(x=>x.kid===head.kid);if(!k)throw new Error('kid');
+  const pub=crypto.createPublicKey({key:k,format:'jwk'});
+  if(!crypto.verify('RSA-SHA256',Buffer.from(parts[0]+'.'+parts[1]),pub,Buffer.from(parts[2],'base64url')))throw new Error('sig');
+  const iss=String(pay.iss||'');
+  if(iss!=='https://accounts.google.com'&&iss!=='accounts.google.com')throw new Error('iss');
+  if(pay.aud!==GID)throw new Error('aud');
+  if(!(pay.exp*1000>Date.now()))throw new Error('exp');
+  return pay;
+}
 async function llm(m,messages){
   const r=await fetch(m.base.replace(/\/$/,'')+'/chat/completions',{method:'POST',headers:{'content-type':'application/json',authorization:'Bearer '+m.key},body:JSON.stringify({model:m.model,messages}),signal:AbortSignal.timeout(90000)});
   const t=await r.text();let j;try{j=JSON.parse(t)}catch(e){}
@@ -77,6 +96,16 @@ const srv=http.createServer(async(req,res)=>{
       c.messages.push({id:uid(),role:'assistant',who:'Instinct',text:String(b.text||'').slice(0,20000),ts:Date.now()});save();return send(res,200,{ok:true})}
     return send(res,404,{error:'nf'});
   }
+  if(p==='/auth/gis'&&req.method==='POST'){
+    const b=await body(req);
+    try{
+      const info=await verifyIdToken(String(b.credential||''));
+      const email=String(info.email||'').toLowerCase();
+      if(!info.email_verified||!ALLOWED.includes(email))return send(res,403,{error:'denied'});
+      res.writeHead(200,{'content-type':'application/json','set-cookie':'s='+mkCookie(email)+'; HttpOnly; Path=/; Max-Age=2592000; SameSite=Lax'+secureCk});
+      return res.end(JSON.stringify({ok:true,email}));
+    }catch(e){return send(res,401,{error:'token'})}
+  }
   if(p==='/auth/google'){
     if(!GID)return send(res,503,{error:'Google login not configured'});
     const st=uid();
@@ -96,7 +125,7 @@ const srv=http.createServer(async(req,res)=>{
   }
   if(p==='/auth/dev'&&DEV_LOGIN){res.writeHead(302,{location:'/','set-cookie':'s='+mkCookie(ALLOWED[0])+'; HttpOnly; Path=/; SameSite=Lax'});return res.end()}
   if(p==='/auth/logout'){res.writeHead(302,{location:'/','set-cookie':'s=; Path=/; Max-Age=0'});return res.end()}
-  if(p==='/api/config')return send(res,200,{google:!!GID,bridge:bridgeLive(),builtin:!!BUILTIN,dev:DEV_LOGIN,mail:!!MAIL_URL});
+  if(p==='/api/config')return send(res,200,{google:!!GID,gcid:GID,bridge:bridgeLive(),builtin:!!BUILTIN,dev:DEV_LOGIN,mail:!!MAIL_URL});
   if(p.startsWith('/api/')){
     const email=readSess(req);if(!email)return send(res,401,{error:'login'});
     const us=user(email);const b=req.method==='POST'||req.method==='PUT'?await body(req):{};
