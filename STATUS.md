@@ -27,6 +27,7 @@ LIVE (verified)
 ## Chat refresh and recovery (Dec 9, 10:30 PM)
 - The chat view now polls its own chat every 15s while it is open, so a mail reply appears
   in the app without a reload. The draft in the message box survives the refresh.
+- The chat header has a manual refresh button (works on phone) for the same reload.
 - Send is guarded: while a request is in flight the button is disabled, so a double tap
   cannot mail the same message twice.
 - POST /api/restore (owner session only) recreates a chat under a given 12-hex id with its
