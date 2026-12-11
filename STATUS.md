@@ -49,6 +49,13 @@ LIVE (verified)
 - App side: open chat checks /api/chats/<id>/tail every 1s; measured 1.09s from server-side
   change to on-screen.
 
+## Bridge is owner-only (Dec 12, 4:50 AM)
+- Only amaank7007@gmail.com and geekadonis225@gmail.com may send to the Instinct bridge.
+  The send handler refuses anyone else with 403 {error:'bridge_owner_only'} and a message telling
+  them to add their own free model key; nothing is queued or stored for that message.
+- Enforced by a BRIDGE_OWNERS constant in server.js, not by policy. The mail path, Apps Script,
+  [WS-<id>] tags and reply routing are unchanged.
+
 ## Mail scope (Amaan approved 10:09 PM, Dec 9: "Ha thik")
 - Mail sent from the app reaches Instinct as Amaan, from geekadonis225@gmail.com; replies come back into the app chat.
 - Instinct may do real work from those mails: code, files, answers.

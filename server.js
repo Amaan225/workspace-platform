@@ -4,6 +4,8 @@ const PORT=process.env.PORT||3000;
 const BASE=(process.env.BASE_URL||'').replace(/\/$/,'');
 const SECRET=process.env.SESSION_SECRET||crypto.randomBytes(16).toString('hex');
 const ALLOWED=(process.env.ALLOWED_EMAILS||'').toLowerCase().split(',').map(s=>s.trim()).filter(Boolean);
+// The email bridge sends from the owner's Gmail, so only owner accounts may use it.
+const BRIDGE_OWNERS=['amaank7007@gmail.com','geekadonis225@gmail.com'];
 const GID=process.env.GOOGLE_CLIENT_ID||'',GSEC=process.env.GOOGLE_CLIENT_SECRET||'';
 const BRIDGE_TOKEN=process.env.BRIDGE_TOKEN||'';
 const MAIL_URL=process.env.MAIL_WEBHOOK_URL||'',MAIL_SECRET=process.env.MAIL_WEBHOOK_SECRET||'',INSTINCT_ADDR=(process.env.INSTINCT_ADDR||'mq9dyn@mail.instinct.com').toLowerCase();
@@ -180,7 +182,9 @@ const srv=http.createServer(async(req,res)=>{
       if(seg[2]==='send'&&req.method==='POST'){
         const text=String(b.text||'').trim();if(!text)return send(res,400,{error:'empty'});
         const um={id:uid(),role:'user',text,ts:Date.now()};
-        if(b.model==='instinct'){um.to='instinct';um.status='queued';c.messages.push(um);if(c.title==='New chat')c.title=text.slice(0,40);c.ts=Date.now();
+        if(b.model==='instinct'){
+          if(!BRIDGE_OWNERS.includes(email))return send(res,403,{error:'bridge_owner_only',message:'The Instinct email bridge is owner-only. Add your own free model key under Models to chat here, or ask the owner.'});
+          um.to='instinct';um.status='queued';c.messages.push(um);if(c.title==='New chat')c.title=text.slice(0,40);c.ts=Date.now();
           if(MAIL_URL){try{const r=await fetch(MAIL_URL,{method:'POST',redirect:'follow',headers:{'content-type':'text/plain'},body:JSON.stringify({secret:MAIL_SECRET,to:INSTINCT_ADDR,subject:'[WS-'+c.id+'] '+c.title,body:text+'\n\n--\nSent from the Workspace app by '+email+'. Reply to this email; keep the [WS-'+c.id+'] tag in the subject. Money, deletes and account changes must be confirmed on WhatsApp.'}),signal:AbortSignal.timeout(30000)});const j=await r.json().catch(()=>({}));if(j.ok)um.status='emailed';else um.status='queued'}catch(e){um.status='queued'}}
           save();return send(res,200,{queued:true,chat:c})}
         c.messages.push(um);if(c.title==='New chat')c.title=text.slice(0,40);c.ts=Date.now();
