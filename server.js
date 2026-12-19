@@ -1,5 +1,5 @@
 // Workspace platform V1: zero-dependency Node server.
-const http=require('http'),fs=require('fs'),path=require('path'),crypto=require('crypto');
+const http=require('http'),fs=require('fs'),path=require('path'),crypto=require('crypto'),net=require('net'),dns=require('dns').promises;
 const PORT=process.env.PORT||3000;
 const BASE=(process.env.BASE_URL||'').replace(/\/$/,'');
 const SECRET=process.env.SESSION_SECRET||crypto.randomBytes(16).toString('hex');
@@ -68,6 +68,14 @@ function mkCookie(email){const v=Buffer.from(JSON.stringify({e:email,t:Date.now(
 function readSess(req){const m=/(?:^|; )s=([^;]+)/.exec(req.headers.cookie||'');if(!m)return null;const[v,s]=m[1].split('.');if(!v||s!==sign(v))return null;try{const o=JSON.parse(Buffer.from(v,'base64url'));if(Date.now()-o.t>30*864e5)return null;return ALLOWED.includes(o.e)?o.e:null}catch(e){return null}}
 const send=(res,code,obj,h={})=>{res.writeHead(code,{'content-type':'application/json',...h});res.end(JSON.stringify(obj))};
 const body=req=>new Promise(r=>{let b='';req.on('data',c=>{b+=c;if(b.length>2e6)req.destroy()});req.on('end',()=>{try{r(JSON.parse(b||'{}'))}catch(e){r({})}})});
+// in-memory rate limits: a fixed window per key, pruned as it goes
+const hits=new Map();
+function limited(key,limit,winMs){
+  const t=Date.now(),a=(hits.get(key)||[]).filter(x=>t-x<winMs);
+  a.push(t);hits.set(key,a);
+  return a.length>limit;
+}
+setInterval(()=>{const t=Date.now();for(const [k,a] of hits)if(!a.length||t-a[a.length-1]>600000)hits.delete(k)},300000).unref();
 const secureCk=BASE.startsWith('https')?'; Secure':'';
 let JW={t:0,keys:[]};
 async function googleKeys(){
@@ -89,12 +97,74 @@ async function verifyIdToken(tok){
   return pay;
 }
 async function llm(m,messages){
-  const r=await fetch(m.base.replace(/\/$/,'')+'/chat/completions',{method:'POST',headers:{'content-type':'application/json',authorization:'Bearer '+m.key},body:JSON.stringify({model:m.model,messages}),signal:AbortSignal.timeout(90000)});
+  const chk=await checkBase(m.base);
+  if(!chk.ok)throw new Error(chk.err);
+  let key;try{key=decKey(m.key)}catch(e){throw new Error('This model key could not be decrypted. Re-add it under Models.')}
+  const r=await fetch(m.base.replace(/\/$/,'')+'/chat/completions',{method:'POST',redirect:'manual',headers:{'content-type':'application/json',authorization:'Bearer '+key},body:JSON.stringify({model:m.model,messages}),signal:AbortSignal.timeout(90000)});
+  if(r.status>=300&&r.status<400)throw new Error('Model endpoint tried to redirect to another host, which is not allowed.');
   const t=await r.text();let j;try{j=JSON.parse(t)}catch(e){}
   if(!r.ok)throw new Error('Model error '+r.status+': '+(j&&(j.error&&(j.error.message||j.error))||t).toString().slice(0,200));
   return j.choices[0].message.content;
 }
 const pub=m=>({id:m.id,label:m.label,provider:m.provider,model:m.model,hasKey:true});
+// --- model keys encrypted at rest (AES-256-GCM, key derived from a server-side secret) ---
+const STABLE=process.env.KEY_SECRET||process.env.SESSION_SECRET||'';
+const KEYMAT=STABLE?crypto.createHash('sha256').update(STABLE+'|ws-model-keys-v1').digest():null;
+const ENC='enc1:';
+if(!KEYMAT)console.warn('keys: no stable server secret set, model keys stay in plain text');
+function encKey(v){
+  if(!KEYMAT)return String(v);
+  const iv=crypto.randomBytes(12),c=crypto.createCipheriv('aes-256-gcm',KEYMAT,iv);
+  const ct=Buffer.concat([c.update(String(v),'utf8'),c.final()]);
+  return ENC+iv.toString('base64')+'.'+c.getAuthTag().toString('base64')+'.'+ct.toString('base64');
+}
+function decKey(v){
+  const s=String(v||'');
+  if(!s.startsWith(ENC))return s;
+  const p=s.slice(ENC.length).split('.');
+  const d=crypto.createDecipheriv('aes-256-gcm',KEYMAT,Buffer.from(p[0],'base64'));
+  d.setAuthTag(Buffer.from(p[1],'base64'));
+  return Buffer.concat([d.update(Buffer.from(p[2],'base64')),d.final()]).toString('utf8');
+}
+function encryptExistingKeys(){
+  if(!KEYMAT)return 0;let n=0;
+  for(const us of Object.values(db.users||{}))for(const m of (us.models||[]))if(m.key&&!String(m.key).startsWith(ENC)){m.key=encKey(m.key);n++}
+  return n;
+}
+// --- refuse model base URLs that point inside the network (SSRF) ---
+function ipIsPublic(ip){
+  const v=net.isIP(ip);
+  if(v===4){const p=ip.split('.').map(Number);
+    if(p[0]===0||p[0]===10||p[0]===127)return false;
+    if(p[0]===169&&p[1]===254)return false;
+    if(p[0]===172&&p[1]>=16&&p[1]<=31)return false;
+    if(p[0]===192&&p[1]===168)return false;
+    if(p[0]===192&&p[1]===0&&p[2]===0)return false;
+    if(p[0]===100&&p[1]>=64&&p[1]<=127)return false;
+    if(p[0]===198&&(p[1]===18||p[1]===19))return false;
+    if(p[0]>=224)return false;
+    return true;}
+  if(v===6){const a=ip.toLowerCase();
+    if(a==='::1'||a==='::')return false;
+    if(a.startsWith('::ffff:'))return ipIsPublic(a.slice(7));
+    if(a.startsWith('fc')||a.startsWith('fd'))return false;
+    if(/^fe[89ab]/.test(a))return false;
+    return true;}
+  return false;
+}
+async function checkBase(raw){
+  let u;try{u=new URL(String(raw||'').trim())}catch(e){return {ok:false,err:'Base URL is not a valid URL.'}}
+  if(u.protocol!=='https:')return {ok:false,err:'Base URL must start with https://.'};
+  const host=u.hostname.toLowerCase().replace(/^\[|\]$/g,'');
+  if(host==='localhost'||host.endsWith('.localhost')||host.endsWith('.local')||host.endsWith('.internal')||host==='metadata.google.internal')
+    return {ok:false,err:'Base URL must point to a public host, not '+host+'.'};
+  let addrs=[];
+  if(net.isIP(host))addrs=[host];
+  else{try{addrs=(await dns.lookup(host,{all:true,verbatim:true})).map(x=>x.address)}catch(e){return {ok:false,err:'Base URL host could not be resolved: '+host+'.'}}}
+  if(!addrs.length)return {ok:false,err:'Base URL host could not be resolved: '+host+'.'};
+  for(const a of addrs)if(!ipIsPublic(a))return {ok:false,err:'Base URL resolves to a private or internal address ('+a+'), which is not allowed.'};
+  return {ok:true,host,addrs};
+}
 // One place that hands a chat message to the mail bridge, so a failed send is a state, not a guess.
 async function mailOut(email,c,um){
   if(!MAIL_URL)return {ok:false,err:'Mail handoff is not configured on the server'};
@@ -111,6 +181,10 @@ async function mailOut(email,c,um){
 const srv=http.createServer(async(req,res)=>{
   const u=new URL(req.url,'http://x');const p=u.pathname;
   try{
+  const xff=String(req.headers['x-forwarded-for']||'').split(',').map(s=>s.trim()).filter(Boolean);
+  const ip=(xff.length?xff[xff.length-1]:'')||(req.socket&&req.socket.remoteAddress)||'?';
+  if((p.startsWith('/auth/')||p==='/api/config')&&limited('a:'+ip,30,60000))return send(res,429,{error:'Too many attempts. Try again in a minute.'});
+  if(p.startsWith('/api/')&&!p.startsWith('/api/bridge/')&&limited('i:'+ip,300,60000))return send(res,429,{error:'Too many requests. Try again in a minute.'});
   if(p==='/healthz')return send(res,200,{ok:true});
   // Instinct bridge (token auth, not session)
   if(p.startsWith('/api/bridge/')){
@@ -168,6 +242,8 @@ const srv=http.createServer(async(req,res)=>{
   if(p==='/api/config')return send(res,200,{google:!!GID,gcid:GID,bridge:bridgeLive(),builtin:!!BUILTIN,dev:DEV_LOGIN,mail:!!MAIL_URL});
   if(p.startsWith('/api/')){
     const email=readSess(req);if(!email)return send(res,401,{error:'login'});
+    if(limited('s:'+email,240,60000))return send(res,429,{error:'Too many requests. Try again in a minute.'});
+    if(/^\/api\/chats\/[^/]+\/(send|retry)$/.test(p)&&limited('e:'+email,20,60000))return send(res,429,{error:'Slow down: too many messages in a minute.'});
     const us=user(email);const b=req.method==='POST'||req.method==='PUT'?await body(req):{};
     const seg=p.split('/').slice(2);
     if(seg[0]==='state')return send(res,200,{email,chats:us.chats.map(c=>({id:c.id,title:c.title,project:c.project,n:c.messages.length,ts:c.ts})).sort((a,b)=>b.ts-a.ts),projects:us.projects,skills:us.skills,models:[...(BUILTIN?[{id:'builtin',label:BUILTIN.label,provider:'router',model:BUILTIN.model,hasKey:true}]:[]),...us.models.map(pub)],presets:PRESETS,bridge:bridgeLive()});
@@ -231,7 +307,9 @@ const srv=http.createServer(async(req,res)=>{
     }
     if(seg[0]==='models'){
       if(req.method==='POST'){if(!b.key||!b.base||!b.model)return send(res,400,{error:'base, model and key required'});
-        const x={id:uid(),provider:String(b.provider||'Custom'),label:String(b.provider||'Custom')+' · '+b.model,base:String(b.base),model:String(b.model),key:String(b.key)};us.models.push(x);save();return send(res,200,pub(x))}
+        const chk=await checkBase(b.base);
+        if(!chk.ok)return send(res,400,{error:chk.err});
+        const x={id:uid(),provider:String(b.provider||'Custom'),label:String(b.provider||'Custom')+' · '+b.model,base:String(b.base),model:String(b.model),key:encKey(String(b.key))};us.models.push(x);save();return send(res,200,pub(x))}
       if(req.method==='DELETE'&&seg[1]){us.models=us.models.filter(x=>x.id!==seg[1]);save();return send(res,200,{ok:1})}
     }
     return send(res,404,{error:'nf'});
@@ -243,4 +321,4 @@ const srv=http.createServer(async(req,res)=>{
   res.writeHead(200,{'content-type':fp.endsWith('.html')?'text/html; charset=utf-8':fp.endsWith('.css')?'text/css':'text/plain'});fs.createReadStream(fp).pipe(res);
   }catch(e){console.error(e);try{send(res,500,{error:'server'})}catch(_){}}
 });
-loadDB().then(()=>srv.listen(PORT,()=>console.log('listening',PORT)));
+loadDB().then(()=>{const n=encryptExistingKeys();if(n){save();console.log('keys: encrypted '+n+' stored model key(s)')}srv.listen(PORT,()=>console.log('listening',PORT))});
