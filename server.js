@@ -95,6 +95,19 @@ async function llm(m,messages){
   return j.choices[0].message.content;
 }
 const pub=m=>({id:m.id,label:m.label,provider:m.provider,model:m.model,hasKey:true});
+// One place that hands a chat message to the mail bridge, so a failed send is a state, not a guess.
+async function mailOut(email,c,um){
+  if(!MAIL_URL)return {ok:false,err:'Mail handoff is not configured on the server'};
+  try{
+    const r=await fetch(MAIL_URL,{method:'POST',redirect:'follow',headers:{'content-type':'text/plain'},body:JSON.stringify({secret:MAIL_SECRET,to:INSTINCT_ADDR,subject:'[WS-'+c.id+'] '+c.title,body:um.text+'\n\n--\nSent from the Workspace app by '+email+'. Reply to this email; keep the [WS-'+c.id+'] tag in the subject. Money, deletes and account changes must be confirmed on WhatsApp.'}),signal:AbortSignal.timeout(30000)});
+    const j=await r.json().catch(()=>({}));
+    if(j&&j.ok)return {ok:true};
+    return {ok:false,err:'Mail handoff refused it'+(j&&j.error?' ('+String(j.error).slice(0,80)+')':'')};
+  }catch(e){
+    const t=e&&(e.name==='TimeoutError'||e.name==='AbortError');
+    return {ok:false,err:t?'Mail handoff timed out after 30s':'Mail handoff unreachable'};
+  }
+}
 const srv=http.createServer(async(req,res)=>{
   const u=new URL(req.url,'http://x');const p=u.pathname;
   try{
@@ -179,14 +192,24 @@ const srv=http.createServer(async(req,res)=>{
       if(seg[2]==='tail'&&req.method==='GET')return send(res,200,{n:c.messages.length,sig:c.messages.length+'|'+c.messages.map(m=>(m.status||'-')+':'+(m.text||'').length).join(',')+'|'+c.title});
       if(!seg[2]&&req.method==='DELETE'){us.chats=us.chats.filter(x=>x!==c);save();return send(res,200,{ok:1})}
       if(seg[2]==='rename'){c.title=String(b.title||c.title).slice(0,80);save();return send(res,200,c)}
+      if(seg[2]==='retry'&&req.method==='POST'){
+        const m=c.messages.find(x=>x.id===String(b.message||''));
+        if(!m||m.to!=='instinct')return send(res,404,{error:'no message'});
+        if(m.status==='answered')return send(res,400,{error:'This message already got a reply.'});
+        if(!BRIDGE_OWNERS.includes(email))return send(res,403,{error:'bridge_owner_only',message:'The Instinct email bridge is owner-only.'});
+        const out=await mailOut(email,c,m);
+        m.status=out.ok?'emailed':'failed';if(out.ok)delete m.err;else m.err=out.err;
+        c.ts=Date.now();save();
+        return send(res,200,{sent:out.ok,error:out.ok?undefined:out.err,chat:c})}
       if(seg[2]==='send'&&req.method==='POST'){
         const text=String(b.text||'').trim();if(!text)return send(res,400,{error:'empty'});
         const um={id:uid(),role:'user',text,ts:Date.now()};
         if(b.model==='instinct'){
           if(!BRIDGE_OWNERS.includes(email))return send(res,403,{error:'bridge_owner_only',message:'The Instinct email bridge is owner-only. Add your own free model key under Models to chat here, or ask the owner.'});
-          um.to='instinct';um.status='queued';c.messages.push(um);if(c.title==='New chat')c.title=text.slice(0,40);c.ts=Date.now();
-          if(MAIL_URL){try{const r=await fetch(MAIL_URL,{method:'POST',redirect:'follow',headers:{'content-type':'text/plain'},body:JSON.stringify({secret:MAIL_SECRET,to:INSTINCT_ADDR,subject:'[WS-'+c.id+'] '+c.title,body:text+'\n\n--\nSent from the Workspace app by '+email+'. Reply to this email; keep the [WS-'+c.id+'] tag in the subject. Money, deletes and account changes must be confirmed on WhatsApp.'}),signal:AbortSignal.timeout(30000)});const j=await r.json().catch(()=>({}));if(j.ok)um.status='emailed';else um.status='queued'}catch(e){um.status='queued'}}
-          save();return send(res,200,{queued:true,chat:c})}
+          um.to='instinct';um.status='sending';c.messages.push(um);if(c.title==='New chat')c.title=text.slice(0,40);c.ts=Date.now();
+          const out=await mailOut(email,c,um);
+          um.status=out.ok?'emailed':'failed';if(out.ok)delete um.err;else um.err=out.err;
+          save();return send(res,200,{sent:out.ok,chat:c})}
         c.messages.push(um);if(c.title==='New chat')c.title=text.slice(0,40);c.ts=Date.now();
         let m=b.model==='builtin'?BUILTIN:us.models.find(x=>x.id===b.model);
         if(!m){c.messages.push({id:uid(),role:'assistant',who:'System',text:'No model selected. Add a free API key under Models, or pick one.',ts:Date.now(),error:true});save();return send(res,200,{chat:c})}
