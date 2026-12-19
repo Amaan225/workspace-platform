@@ -52,7 +52,9 @@ h1{font-size:24px;margin-bottom:4px}.sub{color:var(--mu);font-size:14px;margin-b
 <script>
 const $=id=>document.getElementById(id);let S=null,cur=null,view='chat',C={},model=localStorage.model||'';
 const esc=s=>String(s).replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
-async function api(p,m='GET',b){const r=await fetch('/api/'+p,{method:m,headers:{'content-type':'application/json'},body:b?JSON.stringify(b):undefined});if(r.status===401){showLogin();throw 0}return r.json()}
+async function api(p,m='GET',b){const r=await fetch('/api/'+p,{method:m,headers:{'content-type':'application/json'},body:b?JSON.stringify(b):undefined});if(r.status===401){showLogin();throw 0}if(r.status===429){slowDown();throw 0}return r.json()}
+let slowUntil=0;
+function slowDown(){const now=Date.now();if(now<slowUntil)return;slowUntil=now+60000;if(!$('view'))return;$('view').innerHTML='<div class=body><div class=msgs><h1>Slow down</h1><div class=sub>Too many requests from this network in the last minute. Wait a moment, then reload.</div><button class=btn onclick="location.reload()">Reload</button></div></div>'}
 function showLogin(){const e=new URLSearchParams(location.search).get('e');$('lerr').textContent=e?({denied:'This Google account is not approved.',state:'Login expired, try again.',token:'Google login failed.'}[e]||''):'';$('login').style.display='flex';fetch('/api/config').then(r=>r.json()).then(c=>{if(!c.gcid){$('glink').style.display='none';$('lerr').textContent='Google login is not configured yet.';return}gisInit(c.gcid)})}
 let gisLoaded=false;
 function gisInit(id){if(gisLoaded)return;gisLoaded=true;const s=document.createElement('script');s.src='https://accounts.google.com/gsi/client';s.onload=()=>{try{google.accounts.id.initialize({client_id:id,callback:onCred});google.accounts.id.renderButton($('gbtn'),{theme:'filled_black',size:'large',text:'continue_with',shape:'rectangular',width:280})}catch(e){$('lerr').textContent='Google login could not load.'}};s.onerror=()=>{$('lerr').textContent='Google login could not load.'};document.head.appendChild(s)}
