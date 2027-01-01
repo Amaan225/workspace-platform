@@ -13,6 +13,7 @@ const DEV_LOGIN=process.env.DEV_LOGIN==='1';
 const DATA=process.env.DATA_DIR||path.join(__dirname,'data');
 try{fs.mkdirSync(DATA,{recursive:true})}catch(e){}
 const FILE=path.join(DATA,'db.json');
+let fileMtime=0;try{fileMtime=fs.statSync(FILE).mtimeMs}catch(e){}
 let db={users:{}};
 try{db=JSON.parse(fs.readFileSync(FILE,'utf8'))}catch(e){}
 // persistent store: Postgres (Neon) when DATABASE_URL is set, JSON file otherwise
@@ -22,25 +23,44 @@ if(PGURL){
   try{const {Pool}=require('pg');pool=new Pool({connectionString:PGURL,ssl:{rejectUnauthorized:false},max:3});console.log('store: postgres configured')}
   catch(e){console.error('store: pg init failed:',e.message)}
 }
+// A failed store must never be silent: while it is down, writes are refused rather than
+// written to the container's own disk, which does not survive a restart.
+let storeDown=false;
 async function loadDB(){
   if(!pool)return;
   try{
     await pool.query('create table if not exists app_state(id text primary key, doc jsonb not null, updated_at timestamptz not null default now())');
-    const r=await pool.query("select doc from app_state where id='main'");
-    if(r.rows[0]&&r.rows[0].doc&&r.rows[0].doc.users){db=r.rows[0].doc;console.log('store: loaded from postgres, users='+Object.keys(db.users).length)}
-    else{await pool.query("insert into app_state(id,doc) values('main',$1::jsonb) on conflict (id) do nothing",[JSON.stringify(db)]);console.log('store: seeded postgres')}
-  }catch(e){console.error('store: load failed, falling back to file:',e.message);pool=null}
+    const r=await pool.query("select doc, updated_at from app_state where id='main'");
+    const row=r.rows[0];
+    const rowAt=row&&row.updated_at?new Date(row.updated_at).getTime():0;
+    const fileHasUsers=!!(db&&db.users&&Object.keys(db.users).length);
+    if(fileHasUsers&&fileMtime>rowAt){
+      await pool.query("insert into app_state(id,doc,updated_at) values('main',$1::jsonb,now()) on conflict (id) do update set doc=$1::jsonb, updated_at=now()",[JSON.stringify(db)]);
+      console.log('store: local file is newer than postgres, pushed the file document through');
+    }else if(row&&row.doc&&row.doc.users){
+      db=row.doc;console.log('store: loaded from postgres, users='+Object.keys(db.users).length)
+    }else{
+      await pool.query("insert into app_state(id,doc) values('main',$1::jsonb) on conflict (id) do nothing",[JSON.stringify(db)]);console.log('store: seeded postgres')
+    }
+    storeDown=false;
+  }catch(e){storeDown=true;console.error('store: load failed, storage marked down, writes will be refused:',e.message)}
 }
 let saveT=null;let lastPoll=0;const bridgeLive=()=>!!BRIDGE_TOKEN&&Date.now()-lastPoll<15*60*1000;
 let pgSaving=false,pgDirty=false;
 async function pgSave(){
   if(pgSaving){pgDirty=true;return}
   pgSaving=true;
-  try{await pool.query("insert into app_state(id,doc,updated_at) values('main',$1::jsonb,now()) on conflict (id) do update set doc=$1::jsonb, updated_at=now()",[JSON.stringify(db)])}
-  catch(e){console.error('store: save failed:',e.message)}
+  try{await pool.query("insert into app_state(id,doc,updated_at) values('main',$1::jsonb,now()) on conflict (id) do update set doc=$1::jsonb, updated_at=now()",[JSON.stringify(db)]);storeDown=false}
+  catch(e){storeDown=true;console.error('store: save failed, storage marked down:',e.message)}
   pgSaving=false;
   if(pgDirty){pgDirty=false;pgSave()}
 }
+// While the store is down, re-probe it; the in-memory document is authoritative for this process.
+if(pool)setInterval(async()=>{
+  if(!storeDown)return;
+  try{await pool.query('select 1');storeDown=false;console.log('store: back up, pushing the in-memory document');await pgSave()}
+  catch(e){}
+},30000);
 function save(){clearTimeout(saveT);saveT=setTimeout(()=>{if(pool){pgSave()}else{try{fs.writeFile(FILE,JSON.stringify(db),()=>{})}catch(e){}}},200)}
 const uid=()=>crypto.randomBytes(6).toString('hex');
 function user(email){
@@ -185,10 +205,11 @@ const srv=http.createServer(async(req,res)=>{
   const ip=(xff.length?xff[xff.length-1]:'')||(req.socket&&req.socket.remoteAddress)||'?';
   if((p.startsWith('/auth/')||p==='/api/config')&&limited('a:'+ip,30,60000))return send(res,429,{error:'Too many attempts. Try again in a minute.'});
   if(p.startsWith('/api/')&&!p.startsWith('/api/bridge/')&&limited('i:'+ip,300,60000))return send(res,429,{error:'Too many requests. Try again in a minute.'});
-  if(p==='/healthz')return send(res,200,{ok:true});
+  if(p==='/healthz')return send(res,200,{ok:true,store:pool?(storeDown?'down':'up'):'file'});
   // Instinct bridge (token auth, not session)
   if(p.startsWith('/api/bridge/')){
     if(!BRIDGE_TOKEN||req.headers.authorization!=='Bearer '+BRIDGE_TOKEN)return send(res,401,{error:'unauthorized'});
+    if(pool&&storeDown&&req.method!=='GET')return send(res,503,{error:'Storage is unavailable right now, so nothing was saved. Retry shortly.'});
     if(p==='/api/bridge/pending'){lastPoll=Date.now();const out=[];for(const us of Object.values(db.users))for(const c of us.chats)for(const m of c.messages)if(m.to==='instinct'&&m.status==='queued')out.push({user:us.email,chat:c.id,message:m.id,text:m.text,title:c.title});return send(res,200,{pending:out})}
     if(p==='/api/bridge/ingest'&&req.method==='POST'){
       lastPoll=Date.now();const b=await body(req);let n=0;
@@ -243,6 +264,7 @@ const srv=http.createServer(async(req,res)=>{
   if(p.startsWith('/api/')){
     const email=readSess(req);if(!email)return send(res,401,{error:'login'});
     if(limited('s:'+email,240,60000))return send(res,429,{error:'Too many requests. Try again in a minute.'});
+    if(pool&&storeDown&&req.method!=='GET')return send(res,503,{error:'Storage is unavailable right now, so nothing was saved. Try again in a minute.'});
     if(/^\/api\/chats\/[^/]+\/(send|retry)$/.test(p)&&limited('e:'+email,20,60000))return send(res,429,{error:'Slow down: too many messages in a minute.'});
     const us=user(email);const b=req.method==='POST'||req.method==='PUT'?await body(req):{};
     const seg=p.split('/').slice(2);
