@@ -135,6 +135,27 @@ done
 jq -e '.doc.users["owner@example.com"]' "$S5" >/dev/null 2>&1 && ok "recover: the in-memory document was pushed once the store returned" || bad "recover: nothing was pushed after recovery ($(jq -c '.doc' "$S5" | head -c 120))"
 kill "$P5" 2>/dev/null
 
+# ---------- 6. the 1-minute poll does not write: an ingest with nothing new must not touch the store
+D6="$TMP/d6"; mkdir -p "$D6"
+S6="$TMP/s6.json"; echo '{"doc":null,"updated_at":null,"log":[]}' > "$S6"
+P6=$(start idle 3106 "$D6" DATABASE_URL=postgres://stub FAKEPG_STATE="$S6") || { bad "server did not start (idle)"; }
+C=$(cookie 3106)
+CHAT=$(curl -s -m 5 -X POST -H "cookie: $C" -H 'content-type: application/json' -d '{"title":"idle test"}' "http://127.0.0.1:3106/api/chats" | jq -r '.id')
+curl -s -m 5 -o /dev/null -X POST -H "cookie: $C" -H 'content-type: application/json' -d "{\"id\":\"$CHAT\",\"title\":\"idle test\",\"messages\":[{\"role\":\"user\",\"text\":\"hi instinct\"}]}" "http://127.0.0.1:3106/api/restore"
+sleep 1
+BEFORE=$(jq -r '.log|length' "$S6")
+curl -s -m 5 -o /dev/null -X POST -H 'authorization: Bearer tok' -H 'content-type: application/json' -d '{"messages":[]}' "http://127.0.0.1:3106/api/bridge/ingest"
+sleep 1
+AFTER=$(jq -r '.log|length' "$S6")
+[ "$BEFORE" = "$AFTER" ] && ok "poll: an ingest with nothing new does not write to the store" || bad "poll: empty ingest wrote anyway ($BEFORE -> $AFTER)"
+curl -s -m 5 -o /dev/null -X POST -H 'authorization: Bearer tok' -H 'content-type: application/json' \
+  -d "{\"messages\":[{\"id\":\"m1\",\"from\":\"Instinct <mq9dyn@mail.instinct.com>\",\"subject\":\"[WS-$CHAT] idle test\",\"body\":\"a real reply\"}]}" \
+  "http://127.0.0.1:3106/api/bridge/ingest"
+sleep 1
+AFTER2=$(jq -r '.log|length' "$S6")
+[ "$AFTER2" -gt "$AFTER" ] && ok "poll: a real ingested message does write to the store" || bad "poll: a real ingest did not write ($AFTER -> $AFTER2)"
+kill "$P6" 2>/dev/null
+
 echo
 echo "passed $PASS, failed $FAIL"
 [ "$FAIL" = "0" ]
