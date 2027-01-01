@@ -20,7 +20,7 @@ try{db=JSON.parse(fs.readFileSync(FILE,'utf8'))}catch(e){}
 const PGURL=process.env.DATABASE_URL||'';
 let pool=null;
 if(PGURL){
-  try{const {Pool}=require('pg');pool=new Pool({connectionString:PGURL,ssl:{rejectUnauthorized:false},max:3});console.log('store: postgres configured')}
+  try{const {Pool}=require('pg');pool=new Pool({connectionString:PGURL,ssl:{rejectUnauthorized:false},max:3});pool.on('error',e=>console.error('store: pool error:',e.message));console.log('store: postgres configured')}
   catch(e){console.error('store: pg init failed:',e.message)}
 }
 // A failed store must never be silent: while it is down, writes are refused rather than
@@ -48,10 +48,16 @@ async function loadDB(){
 let saveT=null;let lastPoll=0;const bridgeLive=()=>!!BRIDGE_TOKEN&&Date.now()-lastPoll<15*60*1000;
 let pgSaving=false,pgDirty=false;
 async function pgSave(){
+  if(!pool)return;
   if(pgSaving){pgDirty=true;return}
   pgSaving=true;
-  try{await pool.query("insert into app_state(id,doc,updated_at) values('main',$1::jsonb,now()) on conflict (id) do update set doc=$1::jsonb, updated_at=now()",[JSON.stringify(db)]);storeDown=false}
-  catch(e){storeDown=true;console.error('store: save failed, storage marked down:',e.message)}
+  const q="insert into app_state(id,doc,updated_at) values('main',$1::jsonb,now()) on conflict (id) do update set doc=$1::jsonb, updated_at=now()";
+  try{await pool.query(q,[JSON.stringify(db)]);storeDown=false}
+  catch(e){
+    // Neon suspends after 5 idle minutes and drops its connections; retry once so the write lands
+    try{await pool.query(q,[JSON.stringify(db)]);storeDown=false}
+    catch(e2){storeDown=true;console.error('store: save failed, storage marked down:',e2.message)}
+  }
   pgSaving=false;
   if(pgDirty){pgDirty=false;pgSave()}
 }
@@ -224,7 +230,7 @@ const srv=http.createServer(async(req,res)=>{
         hit.messages.forEach(x=>{if(x.to==='instinct'&&x.status!=='answered')x.status='answered'});
         hit.messages.push({id:uid(),mailId:m.id,role:'assistant',who:'Instinct (email)',text:String(m.body||'').slice(0,20000),ts:Date.now()});hit.ts=Date.now();n++;
       }
-      save();return send(res,200,{ok:true,ingested:n});
+      if(n)save();return send(res,200,{ok:true,ingested:n});
     }
     if(p==='/api/bridge/reply'&&req.method==='POST'){const b=await body(req);const us=db.users[b.user];const c=us&&us.chats.find(x=>x.id===b.chat);if(!c)return send(res,404,{error:'no chat'});
       const orig=c.messages.find(x=>x.id===b.message);if(orig)orig.status='answered';
